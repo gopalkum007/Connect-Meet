@@ -7,22 +7,33 @@ import crypto from "node:crypto";
 import { Meeting } from "../models/meeting.model.js";
 import { sendResetPasswordEmail } from "../services/mailService.js";
 
+
+const LOCAL_ORIGIN_REGEX = /^https?:\/\/(localhost|127\.0\.0\.1|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3})(:\d+)?$/;
+
+const escapeRegex = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 const getFrontendUrl = (req) => {
-    if (process.env.FRONTEND_URL) {
-        return process.env.FRONTEND_URL.replace(/\/$/, "");
-    }
     const origin = req.headers.origin || req.headers.referer;
     if (origin) {
         try {
             const parsed = new URL(origin);
-            return `${parsed.protocol}//${parsed.host}`;
+            const normalizedOrigin = `${parsed.protocol}//${parsed.host}`;
+            if (LOCAL_ORIGIN_REGEX.test(normalizedOrigin)) {
+                return normalizedOrigin;
+            }
+            if (!process.env.FRONTEND_URL) {
+                return normalizedOrigin;
+            }
         } catch {
             // fallback
         }
     }
+    if (process.env.FRONTEND_URL) {
+        return process.env.FRONTEND_URL.replace(/\/$/, "");
+    }
     return process.env.NODE_ENV === "production"
         ? "https://connect-meet-wk21.onrender.com"
-        : "http://localhost:5173";
+        : "http://localhost:3000";
 };
 
 const isDbConnected = () => mongoose.connection.readyState === 1;
@@ -407,7 +418,7 @@ const updateUserProfile = async (req, res) => {
         }
 
         if (name && typeof name === "string") user.name = name.trim();
-        if (email !== undefined && typeof email === "string") user.email = email.trim();
+        if (email !== undefined && typeof email === "string") user.email = email.trim().toLowerCase();
         if (avatar !== undefined && typeof avatar === "string") user.avatar = avatar;
 
         await user.save();
@@ -485,7 +496,7 @@ const forgotPassword = async (req, res) => {
 
         const user = await User.findOne({
             $or: [
-                { email: identifier },
+                { email: { $regex: new RegExp(`^${escapeRegex(identifier)}$`, "i") } },
                 { username: identifier }
             ]
         });
@@ -493,6 +504,13 @@ const forgotPassword = async (req, res) => {
         if (!user) {
             // Safe generic response to avoid account enumeration
             return res.status(httpStatus.OK).json({ message: genericMessage });
+        }
+
+        const recipientEmail = (user.email || (identifier.includes("@") ? identifier : "")).trim();
+        if (!recipientEmail) {
+            return res.status(httpStatus.BAD_REQUEST).json({
+                message: "No email address is linked to this account. Please add your email in Settings or contact support."
+            });
         }
 
         // Generate cryptographically secure token
@@ -508,12 +526,21 @@ const forgotPassword = async (req, res) => {
         const frontendBase = getFrontendUrl(req);
         const resetUrl = `${frontendBase}/reset-password/${resetToken}`;
 
-        const recipientEmail = user.email || (identifier.includes("@") ? identifier : "");
-        await sendResetPasswordEmail({
+        const emailResult = await sendResetPasswordEmail({
             to: recipientEmail,
             username: user.name || user.username,
             resetUrl
         });
+
+        if (!emailResult?.success) {
+            user.resetPasswordToken = null;
+            user.resetPasswordExpires = null;
+            await user.save();
+
+            return res.status(httpStatus.BAD_GATEWAY).json({
+                message: "Unable to send password reset email right now. Please verify SMTP email credentials on the server and try again."
+            });
+        }
 
         return res.status(httpStatus.OK).json({ message: genericMessage });
     } catch (err) {
@@ -581,8 +608,8 @@ const resetPassword = async (req, res) => {
         const hashedPassword = await bcrypt.hash(password, 10);
 
         user.password = hashedPassword;
-        user.resetPasswordToken = undefined;
-        user.resetPasswordExpires = undefined;
+        user.resetPasswordToken = null;
+        user.resetPasswordExpires = null;
         await user.save();
 
         return res.status(httpStatus.OK).json({ message: "Password reset successfully. Please sign in." });

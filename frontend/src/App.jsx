@@ -43,6 +43,7 @@ function App() {
               <Route path="/history" element={<History />} />
               <Route path="/settings" element={<Settings />} />
               <Route path="/meet/:url" element={<Meeting />} />
+              <Route path="/meeting/:url" element={<Meeting />} />
               <Route path="/:url" element={<RoomRouteOrNotFound />} />
               <Route path="*" element={<NotFound />} />
             </Routes>

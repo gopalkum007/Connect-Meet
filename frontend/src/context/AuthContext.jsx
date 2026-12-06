@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { loginUser as apiLogin, registerUser as apiRegister } from '../api/auth.api.js';
 import { fetchMeetingHistory as apiFetchHistory, addMeetingToHistory as apiAddHistory, createMeeting as apiCreateMeeting, deleteMeetingFromHistory as apiDeleteHistory } from '../api/meeting.api.js';
@@ -11,27 +11,57 @@ export const AuthProvider = ({ children }) => {
   const [user, setUser] = useState(null);
   const [preferredLanguage, setPreferredLanguage] = useState('en');
   const [loading, setLoading] = useState(false);
+  const [isAuthLoading, setIsAuthLoading] = useState(() => Boolean(localStorage.getItem('token')));
   const navigate = useNavigate();
 
+  const clearSession = useCallback(() => {
+    localStorage.removeItem('token');
+    setToken(null);
+    setUser(null);
+    setPreferredLanguage('en');
+  }, []);
+
   useEffect(() => {
+    const handleUnauthorized = () => {
+      clearSession();
+    };
+    window.addEventListener('auth:unauthorized', handleUnauthorized);
+    return () => window.removeEventListener('auth:unauthorized', handleUnauthorized);
+  }, [clearSession]);
+
+  useEffect(() => {
+    let isMounted = true;
     const loadProfile = async () => {
-      if (token) {
-        try {
-          const profile = await getUserProfile(token);
-          setUser(profile);
-          setPreferredLanguage(profile.preferredLanguage || 'en');
-        } catch (error) {
-          console.error("Failed to load user profile:", error);
-          if (error.response?.status === 404 || error.response?.status === 401) {
-            logout();
-          }
+      if (!token) {
+        setIsAuthLoading(false);
+        return;
+      }
+
+      setIsAuthLoading(true);
+      try {
+        const profile = await getUserProfile(token);
+        if (!isMounted) return;
+        setUser(profile);
+        setPreferredLanguage(profile.preferredLanguage || 'en');
+      } catch (error) {
+        if (!isMounted) return;
+        console.error("Failed to load user profile:", error);
+        if (error.response?.status === 404 || error.response?.status === 401 || error.response?.status === 403) {
+          clearSession();
+        }
+      } finally {
+        if (isMounted) {
+          setIsAuthLoading(false);
         }
       }
     };
     loadProfile();
-  }, [token]);
+    return () => {
+      isMounted = false;
+    };
+  }, [token, clearSession]);
 
-  const handleLogin = async (username, password) => {
+  const handleLogin = async (username, password, redirectTo = '/home') => {
     setLoading(true);
     try {
       const data = await apiLogin(username, password);
@@ -42,7 +72,8 @@ export const AuthProvider = ({ children }) => {
         const profile = await getUserProfile(data.token);
         setUser(profile);
         setPreferredLanguage(profile.preferredLanguage || 'en');
-        navigate('/home');
+        setIsAuthLoading(false);
+        navigate(redirectTo || '/home', { replace: true });
       }
       return data;
     } catch (error) {
@@ -52,10 +83,10 @@ export const AuthProvider = ({ children }) => {
     }
   };
 
-  const handleRegister = async (name, username, password) => {
+  const handleRegister = async (name, username, password, email) => {
     setLoading(true);
     try {
-      const data = await apiRegister(name, username, password);
+      const data = await apiRegister(name, username, password, email);
       return data.message;
     } catch (error) {
       console.error("AuthContext registration error:", error);
@@ -127,15 +158,12 @@ export const AuthProvider = ({ children }) => {
   };
 
   const logout = () => {
-    localStorage.removeItem('token');
-    setToken(null);
-    setUser(null);
-    setPreferredLanguage('en');
+    clearSession();
     navigate('/auth');
   };
 
   const isAuthenticated = () => {
-    return !!token;
+    return !!(token || localStorage.getItem('token'));
   };
 
   return (
@@ -145,6 +173,7 @@ export const AuthProvider = ({ children }) => {
         user,
         preferredLanguage,
         loading,
+        isAuthLoading,
         handleLogin,
         handleRegister,
         getHistoryOfUser,

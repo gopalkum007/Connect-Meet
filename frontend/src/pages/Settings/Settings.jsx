@@ -9,6 +9,7 @@ import Button from '../../components/common/Button.jsx';
 import Switch from '../../components/common/Switch.jsx';
 import { Globe, User, Shield, Video, Volume2, Moon, Sun, ArrowLeft } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
+import withAuth from '../../utils/withAuth.jsx';
 import LanguageSelector, { LANGUAGES } from '../../components/LanguageSelector/LanguageSelector.jsx';
 import TranslationToggle from '../../components/TranslationToggle/TranslationToggle.jsx';
 
@@ -535,4 +536,4 @@ const Settings = () => {
   );
 };
 
-export default Settings;
+export default withAuth(Settings);

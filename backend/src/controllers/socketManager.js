@@ -5,6 +5,7 @@ import { translateText } from "../services/translationService.js";
 import { PrivateMessage } from "../models/privateMessage.model.js";
 import { MeetingSettings } from "../models/meetingSettings.model.js";
 import { Meeting } from "../models/meeting.model.js";
+import { isOriginAllowed } from "../utils/corsConfig.js";
 
 // Global in-memory state
 let connections = {};        // { roomCode: [socketId, ...] }
@@ -12,8 +13,9 @@ let messages = {};           // { roomCode: [ { sender, data, socket-id-sender }
 let timeOnline = {};         // { socketId: Date }
 let socketUserInfo = {};     // { socketId: { username, preferredLanguage, room, isHandRaised, isSpeaking, audioEnabled, videoEnabled, isHost, isAuthenticated } }
 let activePresenters = {};   // { roomCode: socketId }
-let pendingRequests = {};    // { roomCode: [ { socketId, username, room, preferredLanguage, audioEnabled, videoEnabled, requestTime } ] }
+let pendingRequests = {};    // { roomCode: [ { socketId, clientSessionId, username, room, preferredLanguage, audioEnabled, videoEnabled, requestTime } ] }
 let approvedSockets = {};    // { roomCode: Set<socketId> }
+let approvedSessionIds = {}; // { roomCode: Set<clientSessionId> }
 let inMemorySettings = {};   // { roomCode: { hostId, chatPermission, allowPrivateMessages, allowScreenShare } }
 
 const isDbConnected = () => mongoose.connection.readyState === 1;
@@ -65,32 +67,33 @@ const saveRoomSettings = async (roomCode, data) => {
     return inMemorySettings[roomCode];
 };
 
+const translateMessageForLanguage = async (text, senderLangHint, recipientLang) => {
+    const target = (recipientLang || "en").toLowerCase();
+    try {
+        const result = await translateText(text, "auto", target);
+        const detectedLang = (result.detectedSourceLang || senderLangHint || "en").toLowerCase();
+        const failed = Boolean(result.translationFailed);
+        return {
+            translatedMessage: failed ? "Translation unavailable" : (result.translatedText || text),
+            fromLang: detectedLang,
+            toLang: target,
+            translationFailed: failed
+        };
+    } catch (err) {
+        return {
+            translatedMessage: "Translation unavailable",
+            fromLang: (senderLangHint || "en").toLowerCase(),
+            toLang: target,
+            translationFailed: true
+        };
+    }
+};
+
 export const connectToSocket = (server) => {
-    const defaultOrigins = [
-        "https://connect-meet-wk21.onrender.com",
-        "http://localhost:5173",
-        "http://localhost:3000",
-        "http://127.0.0.1:5173",
-        "http://127.0.0.1:3000"
-    ];
-
-    const envOrigins = (process.env.CORS_ORIGIN || "")
-        .split(",")
-        .map(s => s.trim())
-        .filter(Boolean);
-
-    const allowedOrigins = Array.from(new Set([...defaultOrigins, ...envOrigins]));
-
     const io = new Server(server, {
         cors: {
             origin: (origin, callback) => {
-                if (!origin) return callback(null, true);
-                if (
-                    allowedOrigins.includes("*") ||
-                    allowedOrigins.includes(origin) ||
-                    origin.startsWith("http://localhost:") ||
-                    origin.startsWith("http://127.0.0.1:")
-                ) {
+                if (isOriginAllowed(origin)) {
                     return callback(null, true);
                 }
                 return callback(new Error("Socket CORS blocked: Origin not allowed"), false);
@@ -137,6 +140,56 @@ export const connectToSocket = (server) => {
         next();
     });
 
+    const evictSocketFromRoom = (oldSid, roomCode) => {
+        if (!oldSid || !roomCode) return;
+
+        if (pendingRequests[roomCode]) {
+            const hadPending = pendingRequests[roomCode].some(r => r.socketId === oldSid);
+            if (hadPending) {
+                pendingRequests[roomCode] = pendingRequests[roomCode].filter(r => r.socketId !== oldSid);
+                io.to(roomCode).emit("cancel-join-request", { candidateSocketId: oldSid });
+            }
+        }
+
+        if (activePresenters[roomCode] === oldSid) {
+            delete activePresenters[roomCode];
+            io.to(roomCode).emit("stop-screen-share", { socketId: oldSid });
+        }
+
+        if (approvedSockets[roomCode]) {
+            approvedSockets[roomCode].delete(oldSid);
+        }
+
+        delete socketUserInfo[oldSid];
+        delete timeOnline[oldSid];
+
+        if (connections[roomCode]) {
+            const idx = connections[roomCode].indexOf(oldSid);
+            if (idx !== -1) {
+                connections[roomCode].splice(idx, 1);
+                io.to(roomCode).emit("user-left", oldSid);
+                io.to(roomCode).emit("participant-count-updated", { count: connections[roomCode].length });
+            }
+            if (connections[roomCode].length === 0) {
+                delete connections[roomCode];
+            }
+        }
+
+        const oldSocket = io.sockets.sockets.get(oldSid);
+        if (oldSocket) {
+            try {
+                oldSocket.leave(roomCode);
+                oldSocket.disconnect(true);
+            } catch (e) {}
+        }
+    };
+
+    const pruneDisconnectedFromRoom = (roomCode) => {
+        if (!roomCode || !connections[roomCode]) return;
+        const staleIds = connections[roomCode].filter((sid) => !io.sockets.sockets.get(sid)?.connected);
+        staleIds.forEach((staleId) => evictSocketFromRoom(staleId, roomCode));
+    };
+
     io.on("connection", (socket) => {
         console.log("[SOCKET] Client connected:", socket.id, socket.user?.isAuthenticated ? `(Authenticated: ${socket.user.username})` : "(Guest)");
 
@@ -144,9 +197,45 @@ export const connectToSocket = (server) => {
         // JOIN REQUEST & HOST APPROVAL
         // -------------------------------------------------------------
         socket.on("join-request", async (info) => {
-            const { room, username, preferredLanguage, audioEnabled, videoEnabled } = info || {};
+            const { room, username, preferredLanguage, audioEnabled, videoEnabled, clientSessionId } = info || {};
             const roomCode = cleanRoom(room);
             if (!roomCode) return;
+
+            const normalizedSessionId = clientSessionId ? String(clientSessionId).trim() : "";
+
+            // Prune disconnected sockets & evict any previous socket from the same browser tab (page refresh / fast reconnect)
+            pruneDisconnectedFromRoom(roomCode);
+            let wasApprovedSession = Boolean(normalizedSessionId && approvedSessionIds[roomCode]?.has(normalizedSessionId));
+
+            if (normalizedSessionId) {
+                const sameTabSockets = new Set();
+                (connections[roomCode] || []).forEach((sid) => {
+                    if (sid !== socket.id && socketUserInfo[sid]?.clientSessionId === normalizedSessionId) {
+                        sameTabSockets.add(sid);
+                    }
+                });
+                (pendingRequests[roomCode] || []).forEach((reqItem) => {
+                    if (reqItem.socketId !== socket.id && reqItem.clientSessionId === normalizedSessionId) {
+                        sameTabSockets.add(reqItem.socketId);
+                    }
+                });
+                Object.keys(socketUserInfo).forEach((sid) => {
+                    if (
+                        sid !== socket.id &&
+                        socketUserInfo[sid]?.room === roomCode &&
+                        socketUserInfo[sid]?.clientSessionId === normalizedSessionId
+                    ) {
+                        sameTabSockets.add(sid);
+                    }
+                });
+
+                sameTabSockets.forEach((oldSid) => {
+                    if (approvedSockets[roomCode]?.has(oldSid) || socketUserInfo[oldSid]?.isHost === true) {
+                        wasApprovedSession = true;
+                    }
+                    evictSocketFromRoom(oldSid, roomCode);
+                });
+            }
 
             const meetingDoc = await getMeetingDoc(roomCode);
             const designatedHost = meetingDoc?.user_id;
@@ -181,26 +270,33 @@ export const connectToSocket = (server) => {
             if (!approvedSockets[roomCode]) {
                 approvedSockets[roomCode] = new Set();
             }
+            if (!approvedSessionIds[roomCode]) {
+                approvedSessionIds[roomCode] = new Set();
+            }
 
-            if (isHost) {
-                // Host is auto-approved and granted host authority
+            if (isHost || wasApprovedSession) {
+                // Host or refreshed pre-approved tab is auto-approved
                 approvedSockets[roomCode].add(socket.id);
+                if (normalizedSessionId) {
+                    approvedSessionIds[roomCode].add(normalizedSessionId);
+                }
                 socketUserInfo[socket.id] = {
                     username: effectiveUsername,
                     preferredLanguage: preferredLanguage || "en",
                     room: roomCode,
+                    clientSessionId: normalizedSessionId,
                     isHandRaised: false,
                     isSpeaking: false,
                     audioEnabled: audioEnabled !== undefined ? audioEnabled : true,
                     videoEnabled: videoEnabled !== undefined ? videoEnabled : true,
-                    isHost: true,
-                    isAuthenticated: true
+                    isHost,
+                    isAuthenticated: socket.user?.isAuthenticated === true
                 };
 
-                socket.emit("join-request-approved", { room: roomCode, isHost: true });
+                socket.emit("join-request-approved", { room: roomCode, isHost });
 
                 // Send any pending join requests to host immediately
-                if (pendingRequests[roomCode] && pendingRequests[roomCode].length > 0) {
+                if (isHost && pendingRequests[roomCode] && pendingRequests[roomCode].length > 0) {
                     socket.emit("pending-join-requests-list", pendingRequests[roomCode]);
                 }
                 return;
@@ -214,6 +310,7 @@ export const connectToSocket = (server) => {
             pendingRequests[roomCode] = pendingRequests[roomCode].filter(r => r.socketId !== socket.id);
             const reqData = {
                 socketId: socket.id,
+                clientSessionId: normalizedSessionId,
                 username: effectiveUsername,
                 room: roomCode,
                 preferredLanguage: preferredLanguage || "en",
@@ -250,7 +347,12 @@ export const connectToSocket = (server) => {
                 return;
             }
 
+            let candidateSessionId = socketUserInfo[candidateSocketId]?.clientSessionId || "";
             if (pendingRequests[roomCode]) {
+                const pendingItem = pendingRequests[roomCode].find(r => r.socketId === candidateSocketId);
+                if (pendingItem?.clientSessionId) {
+                    candidateSessionId = pendingItem.clientSessionId;
+                }
                 pendingRequests[roomCode] = pendingRequests[roomCode].filter(r => r.socketId !== candidateSocketId);
             }
 
@@ -258,6 +360,13 @@ export const connectToSocket = (server) => {
                 approvedSockets[roomCode] = new Set();
             }
             approvedSockets[roomCode].add(candidateSocketId);
+
+            if (candidateSessionId) {
+                if (!approvedSessionIds[roomCode]) {
+                    approvedSessionIds[roomCode] = new Set();
+                }
+                approvedSessionIds[roomCode].add(candidateSessionId);
+            }
 
             io.to(candidateSocketId).emit("join-request-approved", { room: roomCode, isHost: false });
         });
@@ -275,12 +384,20 @@ export const connectToSocket = (server) => {
                 return;
             }
 
+            let candidateSessionId = socketUserInfo[candidateSocketId]?.clientSessionId || "";
             if (pendingRequests[roomCode]) {
+                const pendingItem = pendingRequests[roomCode].find(r => r.socketId === candidateSocketId);
+                if (pendingItem?.clientSessionId) {
+                    candidateSessionId = pendingItem.clientSessionId;
+                }
                 pendingRequests[roomCode] = pendingRequests[roomCode].filter(r => r.socketId !== candidateSocketId);
             }
 
             if (approvedSockets[roomCode]) {
                 approvedSockets[roomCode].delete(candidateSocketId);
+            }
+            if (candidateSessionId && approvedSessionIds[roomCode]) {
+                approvedSessionIds[roomCode].delete(candidateSessionId);
             }
 
             io.to(candidateSocketId).emit("join-request-rejected", { room: roomCode });
@@ -321,6 +438,10 @@ export const connectToSocket = (server) => {
             if (!connections[roomCode]) {
                 connections[roomCode] = [];
             }
+            pruneDisconnectedFromRoom(roomCode);
+            if (!connections[roomCode]) {
+                connections[roomCode] = [];
+            }
             if (!connections[roomCode].includes(socket.id)) {
                 connections[roomCode].push(socket.id);
             }
@@ -353,10 +474,12 @@ export const connectToSocket = (server) => {
             const settings = await getRoomSettings(roomCode);
             const verifiedName = socket.user?.isAuthenticated ? socket.user.username : (username || "Guest");
 
+            const existingSessionId = socketUserInfo[socket.id]?.clientSessionId || "";
             socketUserInfo[socket.id] = {
                 username: verifiedName,
                 preferredLanguage: preferredLanguage || "en",
                 room: roomCode,
+                clientSessionId: existingSessionId,
                 isHandRaised: socketUserInfo[socket.id]?.isHandRaised || false,
                 isSpeaking: socketUserInfo[socket.id]?.isSpeaking || false,
                 audioEnabled: audioEnabled !== undefined ? audioEnabled : true,
@@ -395,34 +518,25 @@ export const connectToSocket = (server) => {
                 io.to(socket.id).emit("pending-join-requests-list", pendingRequests[roomCode]);
             }
 
-            // Handle chat history translation for this user
+            // Sync active screen presenter on join/refresh
+            const presenterSid = activePresenters[roomCode];
+            if (presenterSid && socketUserInfo[presenterSid]) {
+                io.to(socket.id).emit("start-screen-share", {
+                    socketId: presenterSid,
+                    username: socketUserInfo[presenterSid].username || "Guest"
+                });
+            }
+
+            // Handle chat history translation for this user (auto-detect source language, deduplicated via cache)
             if (messages[roomCode] && messages[roomCode].length > 0) {
+                const recipientLang = (preferredLanguage || "en").toLowerCase();
                 for (let a = 0; a < messages[roomCode].length; ++a) {
                     const msgData = messages[roomCode][a];
                     const senderLang = socketUserInfo[msgData['socket-id-sender']]?.preferredLanguage || "en";
-                    const recipientLang = preferredLanguage || "en";
-                    let translatedMsg = msgData['data'];
-                    let detectedLang = senderLang;
-                    let success = true;
-
-                    if (senderLang !== recipientLang) {
-                        try {
-                            const result = await translateText(msgData['data'], senderLang, recipientLang);
-                            translatedMsg = result.translatedText;
-                            detectedLang = result.detectedSourceLang || senderLang;
-                        } catch(err) {
-                            success = false;
-                            translatedMsg = "Translation unavailable";
-                        }
-                    }
+                    const translationPayload = await translateMessageForLanguage(msgData['data'], senderLang, recipientLang);
 
                     io.to(socket.id).emit("chat-message", msgData['data'],
-                        msgData['sender'], msgData['socket-id-sender'], {
-                            translatedMessage: translatedMsg,
-                            fromLang: detectedLang,
-                            toLang: recipientLang,
-                            translationFailed: !success
-                        });
+                        msgData['sender'], msgData['socket-id-sender'], translationPayload);
                 }
             }
         });
@@ -474,31 +588,23 @@ export const connectToSocket = (server) => {
             messages[roomCode].push({ 'sender': sender, "data": data, "socket-id-sender": socket.id });
 
             const senderLang = socketUserInfo[socket.id]?.preferredLanguage || "en";
+            const roomSockets = connections[roomCode] || [];
 
-            // Deliver to each socket in the room with dynamic translation
-            for (const elem of (connections[roomCode] || [])) {
-                const recipientLang = socketUserInfo[elem]?.preferredLanguage || "en";
-                let translatedMessage = data;
-                let success = true;
-                let detectedLang = senderLang;
+            // Deduplicate translation requests across recipients sharing the same target language
+            const uniqueTargetLangs = Array.from(new Set(
+                roomSockets.map((elem) => (socketUserInfo[elem]?.preferredLanguage || "en").toLowerCase())
+            ));
+            const translationsByLang = {};
+            await Promise.all(
+                uniqueTargetLangs.map(async (lang) => {
+                    translationsByLang[lang] = await translateMessageForLanguage(data, senderLang, lang);
+                })
+            );
 
-                if (senderLang !== recipientLang) {
-                    try {
-                        const result = await translateText(data, senderLang, recipientLang);
-                        translatedMessage = result.translatedText;
-                        detectedLang = result.detectedSourceLang || senderLang;
-                    } catch (err) {
-                        success = false;
-                        translatedMessage = "Translation unavailable";
-                    }
-                }
-
-                io.to(elem).emit("chat-message", data, sender, socket.id, {
-                    translatedMessage,
-                    fromLang: detectedLang,
-                    toLang: recipientLang,
-                    translationFailed: !success
-                });
+            // Deliver to each socket in the room with its preferred language payload
+            for (const elem of roomSockets) {
+                const recipientLang = (socketUserInfo[elem]?.preferredLanguage || "en").toLowerCase();
+                io.to(elem).emit("chat-message", data, sender, socket.id, translationsByLang[recipientLang]);
             }
         });
 
@@ -526,15 +632,9 @@ export const connectToSocket = (server) => {
             const senderLang = senderInfo.preferredLanguage || "en";
             const recipientLang = recipientInfo.preferredLanguage || "en";
 
-            let translatedForRecipient = message;
-            let detectedLang = senderLang;
-            try {
-                const result = await translateText(message, senderLang, recipientLang);
-                translatedForRecipient = result.translatedText;
-                detectedLang = result.detectedSourceLang || senderLang;
-            } catch (err) {
-                translatedForRecipient = "Translation unavailable";
-            }
+            const translationPayload = await translateMessageForLanguage(message, senderLang, recipientLang);
+            const translatedForRecipient = translationPayload.translatedMessage;
+            const detectedLang = translationPayload.fromLang;
 
             // Save private message log to database if connected
             if (isDbConnected()) {
@@ -742,6 +842,9 @@ export const connectToSocket = (server) => {
                 } catch (e) {}
             }
 
+            delete approvedSessionIds[roomCode];
+            delete approvedSockets[roomCode];
+
             io.to(roomCode).emit("meeting-ended", {
                 message: "The host has ended this meeting.",
                 meetingCode: roomCode
@@ -784,9 +887,17 @@ export const connectToSocket = (server) => {
         });
 
         socket.on("remove-participant", (info) => {
-            const { toSocketId } = info || {};
+            const { toSocketId, room } = info || {};
+            const roomCode = cleanRoom(room) || socketUserInfo[socket.id]?.room;
             const isAuthorizedHost = socketUserInfo[socket.id]?.isHost === true;
             if (isAuthorizedHost && toSocketId) {
+                const targetSessionId = socketUserInfo[toSocketId]?.clientSessionId;
+                if (roomCode && targetSessionId && approvedSessionIds[roomCode]) {
+                    approvedSessionIds[roomCode].delete(targetSessionId);
+                }
+                if (roomCode && approvedSockets[roomCode]) {
+                    approvedSockets[roomCode].delete(toSocketId);
+                }
                 io.to(toSocketId).emit("remove-participant-request");
             }
         });

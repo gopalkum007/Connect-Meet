@@ -23,6 +23,7 @@ const loginSchema = z.object({
 const registerSchema = z.object({
   name: z.string().min(2, 'Name must be at least 2 characters'),
   username: z.string().min(3, 'Username must be at least 3 characters'),
+  email: z.string().trim().email('Please enter a valid email address').optional().or(z.literal('')),
   password: z.string().min(6, 'Password must be at least 6 characters'),
 });
 
@@ -96,7 +97,11 @@ const Auth = () => {
   const onLoginSubmit = async (data) => {
     setApiError('');
     try {
-      await handleLogin(data.username, data.password);
+      const fromLocation = location.state?.from;
+      const redirectTo = fromLocation?.pathname
+        ? `${fromLocation.pathname}${fromLocation.search || ''}${fromLocation.hash || ''}`
+        : '/home';
+      await handleLogin(data.username, data.password, redirectTo);
       addToast('Welcome back!', 'success');
     } catch (err) {
       const msg = err.response?.data?.message || 'Invalid username or password';
@@ -109,7 +114,7 @@ const Auth = () => {
     setApiError('');
     setSuccessMessage('');
     try {
-      await handleRegister(data.name, data.username, data.password);
+      await handleRegister(data.name, data.username, data.password, data.email?.trim() || '');
       resetRegisterForm();
       // Redirect to login using React Router state with credentials pre-filled
       // Does NOT store in localStorage/sessionStorage
@@ -427,9 +432,19 @@ const Auth = () => {
                     type="text"
                     autoComplete="username"
                     placeholder="Choose a username"
-                    iconLeft={<Mail size={18} />}
+                    iconLeft={<User size={18} />}
                     error={registerErrors.username?.message}
                     {...registerRegister('username')}
+                  />
+                  <Input
+                    label="Email Address (for password recovery)"
+                    id="register-email"
+                    type="email"
+                    autoComplete="email"
+                    placeholder="Enter your email address"
+                    iconLeft={<Mail size={18} />}
+                    error={registerErrors.email?.message}
+                    {...registerRegister('email')}
                   />
                   <Input
                     label="Password"

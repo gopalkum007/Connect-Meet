@@ -4,6 +4,7 @@ import mongoose from "mongoose";
 import { connectToSocket } from "./controllers/socketManager.js";
 import cors from "cors";
 import userRoutes from "./routes/users.routes.js";
+import { isOriginAllowed } from "./utils/corsConfig.js";
 import dotenv from "dotenv";
 import path from "node:path";
 import fs from "node:fs";
@@ -24,35 +25,10 @@ app.set("port", PORT);
 
 // ==================== CORS CONFIGURATION ====================
 
-const defaultAllowedOrigins = [
-    "https://connect-meet-wk21.onrender.com",
-    "http://localhost:3000",
-    "http://localhost:5173",
-    "http://127.0.0.1:3000",
-    "http://127.0.0.1:5173"
-];
-
-const envAllowedOrigins = (process.env.CORS_ORIGIN || "")
-    .split(",")
-    .map(o => o.trim())
-    .filter(Boolean);
-
-const allowedOriginsSet = new Set([...defaultAllowedOrigins, ...envAllowedOrigins]);
-
 // Exactly ONE Express CORS middleware
 app.use(cors({
     origin: (origin, callback) => {
-        // Allow requests with no origin (e.g. mobile apps, curl, server-to-server)
-        if (!origin) {
-            return callback(null, true);
-        }
-
-        if (
-            allowedOriginsSet.has("*") ||
-            allowedOriginsSet.has(origin) ||
-            origin.startsWith("http://localhost:") ||
-            origin.startsWith("http://127.0.0.1:")
-        ) {
+        if (isOriginAllowed(origin)) {
             // Reflect the SINGLE matching origin in Access-Control-Allow-Origin
             return callback(null, true);
         }
@@ -94,7 +70,7 @@ app.use((req, res, next) => {
     next();
 });
 
-// Health check endpoints for deployment platforms (Render, Railway, ECS, Kubernetes, etc.)
+// Health check endpoints for deployment platforms (Render)
 app.get("/health", (req, res) => {
     res.status(200).json({
         status: "ok",

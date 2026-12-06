@@ -9,7 +9,13 @@ import { useAuth } from '../../context/AuthContext.jsx';
 import PrivateChatDrawer from '../../components/PrivateChat/PrivateChatDrawer.jsx';
 import LanguageSelector from '../../components/LanguageSelector/LanguageSelector.jsx';
 import TranslatedMessage from '../../components/TranslatedMessage/TranslatedMessage.jsx';
+import { useTranslation } from '../../hooks/useTranslation.js';
 import { getMeetingDetails } from '../../api/meeting.api.js';
+import {
+  buildRecordingFileName,
+  saveRecordingToDB,
+  triggerLocalSystemDownload
+} from '../../utils/recordingStorage.js';
 import {
   Video,
   VideoOff,
@@ -74,12 +80,55 @@ function drawRoundedRect(ctx, x, y, width, height, radius) {
   ctx.closePath();
 }
 
+const getTabSessionId = () => {
+  try {
+    let id = sessionStorage.getItem('connectmeet_tab_id');
+    if (!id) {
+      id = `tab_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+      sessionStorage.setItem('connectmeet_tab_id', id);
+    }
+    return id;
+  } catch (e) {
+    return `tab_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  }
+};
+
+const getMeetingSessionKey = (code) => `connectmeet_meeting_session_${code}`;
+
+const readMeetingSession = (code) => {
+  if (!code) return null;
+  try {
+    const raw = sessionStorage.getItem(getMeetingSessionKey(code));
+    return raw ? JSON.parse(raw) : null;
+  } catch (e) {
+    return null;
+  }
+};
+
+const saveMeetingSession = (code, data) => {
+  if (!code) return;
+  try {
+    sessionStorage.setItem(getMeetingSessionKey(code), JSON.stringify(data));
+  } catch (e) {}
+};
+
+const clearMeetingSession = (code) => {
+  if (!code) return;
+  try {
+    sessionStorage.removeItem(getMeetingSessionKey(code));
+  } catch (e) {}
+};
+
 const Meeting = () => {
   const { url: rawUrl } = useParams();
   const meetingCode = extractRoomCode(rawUrl);
+  const initialSession = useMemo(() => readMeetingSession(meetingCode), [meetingCode]);
   const navigate = useNavigate();
   const { addToast } = useToast();
-  const { user, preferredLanguage, token } = useAuth();
+  const { user, preferredLanguage, token, isAuthLoading } = useAuth();
+  const clientSessionIdRef = useRef(getTabSessionId());
+  const autoRejoinTriggeredRef = useRef(false);
+  const [mediaReady, setMediaReady] = useState(false);
 
   const connectionsRef = useRef({});
   const socketRef = useRef();
@@ -90,13 +139,25 @@ const Meeting = () => {
   const voiceDetectionFrameRef = useRef(null);
   const isMeetingActiveRef = useRef(true);
   const isCleanedUpRef = useRef(false);
+  const isUnloadingRef = useRef(false);
   const localStreamRef = useRef(null);
   const deviceChangeHandlerRef = useRef(null);
   const mediaInitializedRef = useRef(false);
+  const desiredVideoRef = useRef(initialSession?.video ?? true);
+  const desiredAudioRef = useRef(initialSession?.audio ?? true);
+  const videoAvailableRef = useRef(true);
+  const audioAvailableRef = useRef(true);
+  const selectedVideoRef = useRef(initialSession?.selectedVideo || '');
+  const selectedAudioRef = useRef(initialSession?.selectedAudio || '');
+  const lobbyLanguageRef = useRef(initialSession?.preferredLanguage || localStorage.getItem('preferredLanguage') || preferredLanguage || 'en');
+  const [connectionStatus, setConnectionStatus] = useState('idle'); // 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'disconnected'
+  const { autoTranslate, displayMode: translationDisplayMode, updateDisplayMode } = useTranslation();
 
   // Multi-participant Canvas Recording & layout synchronization refs
   const isRecordingRef = useRef(false);
   const recordingTimeRef = useRef(0);
+  const recordingStartTimeRef = useRef(0);
+  const recordingDurationSnapshotRef = useRef(0);
   const remoteVideoRefs = useRef({});
   const recAudioCtxRef = useRef(null);
   const recAudioDestRef = useRef(null);
@@ -109,14 +170,14 @@ const Meeting = () => {
 
   const [videoAvailable, setVideoAvailable] = useState(true);
   const [audioAvailable, setAudioAvailable] = useState(true);
-  const [video, setVideo] = useState(true);
-  const [audio, setAudio] = useState(true);
+  const [video, setVideo] = useState(() => initialSession?.video ?? true);
+  const [audio, setAudio] = useState(() => initialSession?.audio ?? true);
   const [screen, setScreen] = useState(false);
   const [screenAvailable, setScreenAvailable] = useState(false);
 
   // UI state
   const [askForUsername, setAskForUsername] = useState(true);
-  const [username, setUsername] = useState(user?.name || '');
+  const [username, setUsername] = useState(() => initialSession?.username || user?.name || '');
   const [videos, setVideos] = useState([]);
   const [messages, setMessages] = useState([]);
   const [message, setMessage] = useState('');
@@ -173,10 +234,12 @@ const Meeting = () => {
             setMeetingDetails(details);
             if (details.status === "Ended") {
               setIsMeetingEnded(true);
+              clearMeetingSession(meetingCode);
             } else if (details.status === "Scheduled" && details.scheduledStartTime) {
               const startMs = new Date(details.scheduledStartTime).getTime();
               if (startMs > Date.now()) {
                 setIsWaitingForSchedule(true);
+                clearMeetingSession(meetingCode);
               }
             }
             if (details.chatPermission) {
@@ -226,6 +289,7 @@ const Meeting = () => {
     let unmountTimer = null;
 
     const handleBeforeUnload = () => {
+      isUnloadingRef.current = true;
       cleanUpMediaAndConnections();
     };
     window.addEventListener('beforeunload', handleBeforeUnload);
@@ -299,7 +363,7 @@ const Meeting = () => {
   }, [unreadPrivateMessages]);
 
   const [activeActionMenu, setActiveActionMenu] = useState(null);
-  const [lobbyLanguage, setLobbyLanguage] = useState(() => localStorage.getItem('preferredLanguage') || preferredLanguage || 'en');
+  const [lobbyLanguage, setLobbyLanguage] = useState(() => initialSession?.preferredLanguage || localStorage.getItem('preferredLanguage') || preferredLanguage || 'en');
 
   // Host & Controls enhancements state
   const [participantCount, setParticipantCount] = useState(1);
@@ -317,8 +381,8 @@ const Meeting = () => {
   // Hardware devices states
   const [videoDevices, setVideoDevices] = useState([]);
   const [audioDevices, setAudioDevices] = useState([]);
-  const [selectedVideo, setSelectedVideo] = useState('');
-  const [selectedAudio, setSelectedAudio] = useState('');
+  const [selectedVideo, setSelectedVideo] = useState(() => initialSession?.selectedVideo || '');
+  const [selectedAudio, setSelectedAudio] = useState(() => initialSession?.selectedAudio || '');
 
   // Redesign state additions
   const [meetingDuration, setMeetingDuration] = useState(0);
@@ -363,10 +427,25 @@ const Meeting = () => {
   useEffect(() => {
     localMediaStateRef.current = {
       video,
+      screen,
       audio,
       username: username || user?.name || 'You'
     };
-  }, [video, audio, username, user]);
+    desiredVideoRef.current = video;
+    desiredAudioRef.current = audio;
+  }, [video, screen, audio, username, user]);
+
+  useEffect(() => {
+    selectedVideoRef.current = selectedVideo;
+  }, [selectedVideo]);
+
+  useEffect(() => {
+    selectedAudioRef.current = selectedAudio;
+  }, [selectedAudio]);
+
+  useEffect(() => {
+    lobbyLanguageRef.current = lobbyLanguage;
+  }, [lobbyLanguage]);
 
   useEffect(() => {
     let timer;
@@ -407,6 +486,10 @@ const Meeting = () => {
 
   const handleToggleRecording = async () => {
     if (isRecording) {
+      const elapsedSeconds = recordingStartTimeRef.current
+        ? Math.max(recordingTimeRef.current, Math.round((Date.now() - recordingStartTimeRef.current) / 1000))
+        : recordingTimeRef.current;
+      recordingDurationSnapshotRef.current = elapsedSeconds;
       if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
         mediaRecorderRef.current.stop();
       }
@@ -414,6 +497,8 @@ const Meeting = () => {
     } else {
       try {
         recordedChunksRef.current = [];
+        recordingStartTimeRef.current = Date.now();
+        recordingDurationSnapshotRef.current = 0;
         isRecordingRef.current = true;
 
         // 1. Off-screen in-memory Canvas for multi-participant composition
@@ -428,6 +513,9 @@ const Meeting = () => {
           const AudioContextClass = window.AudioContext || window.webkitAudioContext;
           if (AudioContextClass) {
             const audioCtx = new AudioContextClass();
+            if (audioCtx.state === 'suspended') {
+              await audioCtx.resume();
+            }
             recAudioCtxRef.current = audioCtx;
             const audioDest = audioCtx.createMediaStreamDestination();
             recAudioDestRef.current = audioDest;
@@ -480,7 +568,7 @@ const Meeting = () => {
             {
               socketId: 'local',
               name: localState.username || 'You',
-              videoActive: localState.video,
+              videoActive: Boolean(localState.video || localState.screen),
               videoEl: localVideoRef.current,
               audioActive: localState.audio,
               isSpeaking: localState.audio && activeSpeakerRef.current === socketIdRef.current
@@ -703,25 +791,58 @@ const Meeting = () => {
           }
         };
 
-        recorder.onstop = () => {
+        recorder.onstop = async () => {
+          const durationSeconds = recordingDurationSnapshotRef.current || (
+            recordingStartTimeRef.current
+              ? Math.max(1, Math.round((Date.now() - recordingStartTimeRef.current) / 1000))
+              : recordingTimeRef.current
+          );
           const finalBlob = new Blob(recordedChunksRef.current, { type: selectedType || 'video/webm' });
-          const url = URL.createObjectURL(finalBlob);
+          recordedChunksRef.current = [];
+          stopRecordingCleanup();
+
+          if (!finalBlob || finalBlob.size === 0) {
+            addToast("Recording stopped with no captured video data.", "warning");
+            return;
+          }
+
+          const mimeType = finalBlob.type || selectedType || 'video/webm';
+          const fileName = buildRecordingFileName(meetingCode, mimeType);
+          const now = Date.now();
           const newRecording = {
-            id: Date.now().toString(),
+            id: String(now),
             title: `Meeting ${meetingCode || 'Session'}`,
-            date: new Date().toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' }),
-            duration: formatDuration(recordingTimeRef.current),
-            url: url
+            fileName,
+            mimeType,
+            size: finalBlob.size,
+            createdAt: now,
+            recordedBy: localMediaStateRef.current?.username || 'You',
+            date: new Date(now).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' }),
+            duration: formatDuration(durationSeconds),
+            blob: finalBlob
           };
 
-          try {
-            const existing = JSON.parse(localStorage.getItem('connectmeet_recordings') || '[]');
-            existing.unshift(newRecording);
-            localStorage.setItem('connectmeet_recordings', JSON.stringify(existing));
-          } catch (err) {}
+          // 1. Save immediately to the recorder's own system (Downloads folder)
+          const downloaded = triggerLocalSystemDownload(finalBlob, fileName);
 
-          stopRecordingCleanup();
-          addToast("Multi-participant recording saved! Check Recordings.", "success");
+          // 2. Persist full video Blob in IndexedDB so it plays/downloads from Recordings anytime
+          let savedToDb = false;
+          try {
+            await saveRecordingToDB(newRecording);
+            savedToDb = true;
+          } catch (err) {
+            console.warn("[Recording] IndexedDB save warning:", err);
+          }
+
+          if (downloaded && savedToDb) {
+            addToast(`Recording saved to your Downloads (${fileName}) and added to Recordings.`, "success");
+          } else if (downloaded) {
+            addToast(`Recording downloaded to your system (${fileName}).`, "success");
+          } else if (savedToDb) {
+            addToast("Recording saved in Recordings. Click Download to save to your device.", "success");
+          } else {
+            addToast("Recording finished, but failed to save locally.", "error");
+          }
         };
 
         recorder.start(1000);
@@ -832,7 +953,7 @@ const Meeting = () => {
       setVideoDevices(videoList);
       setAudioDevices(audioList);
 
-      let currentCamId = selectedVideo;
+      let currentCamId = selectedVideoRef.current;
       if (!currentCamId || !videoList.some((d) => d.deviceId === currentCamId)) {
         if (activeStream) {
           const vTrack = activeStream.getVideoTracks()[0];
@@ -847,10 +968,11 @@ const Meeting = () => {
       }
       if (currentCamId) {
         setSelectedVideo(currentCamId);
+        selectedVideoRef.current = currentCamId;
         console.log(`[MEDIA] selected camera: ${currentCamId}`);
       }
 
-      let currentMicId = selectedAudio;
+      let currentMicId = selectedAudioRef.current;
       if (!currentMicId || !audioList.some((d) => d.deviceId === currentMicId)) {
         if (activeStream) {
           const aTrack = activeStream.getAudioTracks()[0];
@@ -865,11 +987,19 @@ const Meeting = () => {
       }
       if (currentMicId) {
         setSelectedAudio(currentMicId);
+        selectedAudioRef.current = currentMicId;
         console.log(`[MEDIA] selected microphone: ${currentMicId}`);
       }
 
-      setVideoAvailable(videoList.length > 0);
-      setAudioAvailable(audioList.length > 0);
+      const hasRealVideo = Boolean(activeStream?.getVideoTracks().some((t) => !t._isDummy && t.readyState === 'live'));
+      const hasRealAudio = Boolean(activeStream?.getAudioTracks().some((t) => !t._isDummy && t.readyState === 'live'));
+      const nextVideoAvailable = videoList.length > 0 && (activeStream ? hasRealVideo : videoAvailableRef.current);
+      const nextAudioAvailable = audioList.length > 0 && (activeStream ? hasRealAudio : audioAvailableRef.current);
+
+      setVideoAvailable(nextVideoAvailable);
+      videoAvailableRef.current = nextVideoAvailable;
+      setAudioAvailable(nextAudioAvailable);
+      audioAvailableRef.current = nextAudioAvailable;
     } catch (err) {
       console.error("[MEDIA] enumerateDevices error:", err);
     }
@@ -880,47 +1010,55 @@ const Meeting = () => {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       console.error("[MEDIA] mediaDevices.getUserMedia not supported in this browser context (HTTPS required)");
       addToast("MediaDevices API is not supported in this browser context (HTTPS required).", "error");
+      videoAvailableRef.current = false;
+      audioAvailableRef.current = false;
+      setVideoAvailable(false);
+      setAudioAvailable(false);
+      setVideo(false);
+      setAudio(false);
+      desiredVideoRef.current = false;
+      desiredAudioRef.current = false;
+      setMediaReady(true);
       return;
     }
     console.log("[MEDIA] mediaDevices available");
 
+    const wantVideo = desiredVideoRef.current;
+    const wantAudio = desiredAudioRef.current;
+    const camConstraint = selectedVideoRef.current ? { deviceId: { ideal: selectedVideoRef.current } } : true;
+    const micConstraint = selectedAudioRef.current ? { deviceId: { ideal: selectedAudioRef.current } } : true;
+
     let stream = null;
+    let hasHardwareVideo = false;
+    let hasHardwareAudio = false;
     console.log("[MEDIA] requesting camera/microphone");
 
     try {
       stream = await navigator.mediaDevices.getUserMedia({
-        video: true,
-        audio: true
+        video: camConstraint,
+        audio: micConstraint
       });
       console.log("[MEDIA] getUserMedia success");
-      setVideoAvailable(true);
-      setAudioAvailable(true);
+      hasHardwareVideo = stream.getVideoTracks().length > 0;
+      hasHardwareAudio = stream.getAudioTracks().length > 0;
     } catch (bothErr) {
       console.warn("[MEDIA] Dual camera/mic acquisition failed, testing individual devices:", bothErr.name);
       handleMediaError(bothErr, 'camera and microphone');
 
       try {
         console.log("[MEDIA] requesting microphone only");
-        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        console.log("[MEDIA] getUserMedia success");
-        setAudioAvailable(true);
-        setVideoAvailable(false);
-        setVideo(false);
+        stream = await navigator.mediaDevices.getUserMedia({ audio: micConstraint });
+        console.log("[MEDIA] getUserMedia success (audio only)");
+        hasHardwareAudio = stream.getAudioTracks().length > 0;
       } catch (audioErr) {
         handleMediaError(audioErr, 'microphone');
         try {
           console.log("[MEDIA] requesting camera only");
-          stream = await navigator.mediaDevices.getUserMedia({ video: true });
-          console.log("[MEDIA] getUserMedia success");
-          setVideoAvailable(true);
-          setAudioAvailable(false);
-          setAudio(false);
+          stream = await navigator.mediaDevices.getUserMedia({ video: camConstraint });
+          console.log("[MEDIA] getUserMedia success (video only)");
+          hasHardwareVideo = stream.getVideoTracks().length > 0;
         } catch (videoErr) {
           handleMediaError(videoErr, 'camera');
-          setVideoAvailable(false);
-          setAudioAvailable(false);
-          setVideo(false);
-          setAudio(false);
         }
       }
     }
@@ -930,13 +1068,37 @@ const Meeting = () => {
       return;
     }
 
-    // If hardware devices are unavailable, initialize synthetic tracks so WebRTC handshakes never break
+    // Ensure synthetic tracks exist for any unavailable device so WebRTC handshakes never break
     if (!stream) {
       const dummyAudio = silence();
       const dummyVideo = black();
-      const tracks = [dummyAudio, dummyVideo].filter(Boolean);
-      stream = new MediaStream(tracks);
+      stream = new MediaStream([dummyAudio, dummyVideo].filter(Boolean));
+    } else {
+      if (!hasHardwareAudio) {
+        const dummyAudio = silence();
+        if (dummyAudio) stream.addTrack(dummyAudio);
+      }
+      if (!hasHardwareVideo) {
+        const dummyVideo = black();
+        if (dummyVideo) stream.addTrack(dummyVideo);
+      }
     }
+
+    // Apply restored ON/OFF preferences strictly: never auto-enable a device the user had disabled
+    const finalVideo = hasHardwareVideo && wantVideo;
+    const finalAudio = hasHardwareAudio && wantAudio;
+
+    stream.getVideoTracks().forEach((t) => { t.enabled = finalVideo; });
+    stream.getAudioTracks().forEach((t) => { t.enabled = finalAudio; });
+
+    videoAvailableRef.current = hasHardwareVideo;
+    audioAvailableRef.current = hasHardwareAudio;
+    setVideoAvailable(hasHardwareVideo);
+    setAudioAvailable(hasHardwareAudio);
+    desiredVideoRef.current = finalVideo;
+    desiredAudioRef.current = finalAudio;
+    setVideo(finalVideo);
+    setAudio(finalAudio);
 
     const vTracks = stream.getVideoTracks();
     const aTracks = stream.getAudioTracks();
@@ -970,6 +1132,7 @@ const Meeting = () => {
           console.warn("[MEDIA] video.play error (autoplay policy):", playErr);
         });
     }
+    setMediaReady(true);
   };
 
   const getPermissions = initMedia;
@@ -1087,6 +1250,39 @@ const Meeting = () => {
     }
   }, [isDetailsLoaded, isWaitingForSchedule, isMeetingEnded]);
 
+  // Auto-rejoin active meeting on browser refresh once details, media, and auth are ready
+  useEffect(() => {
+    if (autoRejoinTriggeredRef.current) return;
+    if (!meetingCode || !isDetailsLoaded || isWaitingForSchedule || isMeetingEnded || !mediaReady || isAuthLoading) {
+      return;
+    }
+    const saved = readMeetingSession(meetingCode);
+    if (saved?.joined) {
+      const resolvedName = (saved.username || user?.name || username || '').trim();
+      if (resolvedName) {
+        autoRejoinTriggeredRef.current = true;
+        if (!username) setUsername(resolvedName);
+        setAskForUsername(false);
+        getMedia();
+      }
+    }
+  }, [meetingCode, isDetailsLoaded, isWaitingForSchedule, isMeetingEnded, mediaReady, isAuthLoading, user]);
+
+  // Keep per-tab meeting session synced while joined (skip during unload cleanup)
+  useEffect(() => {
+    if (!isUnloadingRef.current && !isCleanedUpRef.current && !askForUsername && meetingCode && username.trim()) {
+      saveMeetingSession(meetingCode, {
+        joined: true,
+        username: username.trim(),
+        preferredLanguage: lobbyLanguage || preferredLanguage || 'en',
+        audio,
+        video,
+        selectedVideo,
+        selectedAudio
+      });
+    }
+  }, [askForUsername, meetingCode, username, lobbyLanguage, preferredLanguage, audio, video, selectedVideo, selectedAudio]);
+
   // Hardware device changes: hotplug / unplug detection
   useEffect(() => {
     const handleDeviceChange = async () => {
@@ -1125,8 +1321,10 @@ const Meeting = () => {
   }, [askForUsername, isWaitingForHostApproval, video]);
 
   const getMedia = () => {
-    const finalVideo = video && videoAvailable;
-    const finalAudio = audio && audioAvailable;
+    const finalVideo = desiredVideoRef.current && videoAvailableRef.current;
+    const finalAudio = desiredAudioRef.current && audioAvailableRef.current;
+    desiredVideoRef.current = finalVideo;
+    desiredAudioRef.current = finalAudio;
     setVideo(finalVideo);
     setAudio(finalAudio);
 
@@ -1581,6 +1779,7 @@ const Meeting = () => {
   };
 
   const handleCancelMyJoinRequest = () => {
+    clearMeetingSession(meetingCode);
     if (socketRef.current) {
       socketRef.current.emit("cancel-join-request", { room: meetingCode });
     }
@@ -1589,45 +1788,94 @@ const Meeting = () => {
   };
 
   const connectToSocketServer = () => {
-    if (socketRef.current && socketRef.current.connected) return;
+    if (socketRef.current) {
+      if (!socketRef.current.connected) {
+        setConnectionStatus('reconnecting');
+        socketRef.current.connect();
+      }
+      return;
+    }
+    setConnectionStatus('connecting');
     const authToken = token || localStorage.getItem('token');
     const isSecure = server ? server.startsWith('https') : false;
     socketRef.current = io.connect(server, {
       ...(isSecure ? { secure: true } : {}),
+      reconnection: true,
+      reconnectionAttempts: Infinity,
+      reconnectionDelay: 1000,
+      reconnectionDelayMax: 5000,
       auth: authToken ? { token: authToken } : undefined
     });
 
     socketRef.current.on('signal', gotMessageFromServer);
 
     socketRef.current.on('connect', () => {
-      console.log("[SOCKET] Connected to signaling server with ID:", socketRef.current.id);
-      socketIdRef.current = socketRef.current.id;
+      const newSocketId = socketRef.current.id;
+      console.log("[SOCKET] Connected to signaling server with ID:", newSocketId);
+      setConnectionStatus('connected');
 
-      // Emit join request for host approval
+      // If this socket reconnected with a new ID in the same tab, clear stale peer connections & chat before server replays
+      if (socketIdRef.current && socketIdRef.current !== newSocketId) {
+        for (const peerId in connectionsRef.current) {
+          try {
+            connectionsRef.current[peerId].ontrack = null;
+            connectionsRef.current[peerId].onicecandidate = null;
+            connectionsRef.current[peerId].onaddstream = null;
+            connectionsRef.current[peerId].close();
+          } catch (e) {}
+          delete connectionsRef.current[peerId];
+        }
+        videoRef.current = [];
+        setVideos([]);
+        setMessages([]);
+        remoteVideoRefs.current = {};
+      }
+
+      socketIdRef.current = newSocketId;
+      const liveMedia = localMediaStateRef.current || {};
+
+      // Emit join request for host approval / session recovery
       socketRef.current.emit('join-request', {
-        username: username || user?.name || "Guest",
+        username: liveMedia.username || username || user?.name || "Guest",
         token: token || localStorage.getItem('token'),
-        preferredLanguage: lobbyLanguage || preferredLanguage || "en",
+        preferredLanguage: lobbyLanguageRef.current || preferredLanguage || "en",
         room: meetingCode,
-        audioEnabled: audio,
-        videoEnabled: video
+        clientSessionId: clientSessionIdRef.current,
+        audioEnabled: desiredAudioRef.current,
+        videoEnabled: desiredVideoRef.current
       });
     });
 
     socketRef.current.on('disconnect', (reason) => {
       console.warn("[SOCKET] Disconnected from signaling server:", reason);
+      if (reason !== 'io client disconnect' && isMeetingActiveRef.current) {
+        setConnectionStatus('reconnecting');
+      }
     });
 
     socketRef.current.on('connect_error', (error) => {
       console.error("[SOCKET] Signaling connection error:", error.message);
+      if (isMeetingActiveRef.current) {
+        setConnectionStatus('reconnecting');
+      }
     });
 
     socketRef.current.io?.on('reconnect_attempt', (attempt) => {
       console.log(`[SOCKET] Reconnection attempt #${attempt}`);
+      if (isMeetingActiveRef.current) {
+        setConnectionStatus('reconnecting');
+      }
     });
 
     socketRef.current.io?.on('reconnect', (attempt) => {
       console.log(`[SOCKET] Reconnected successfully after ${attempt} attempts`);
+      setConnectionStatus('connected');
+    });
+
+    socketRef.current.io?.on('reconnect_failed', () => {
+      if (isMeetingActiveRef.current) {
+        setConnectionStatus('disconnected');
+      }
     });
 
     socketRef.current.on('waiting-for-host-approval', () => {
@@ -1640,25 +1888,30 @@ const Meeting = () => {
       setIsJoinRejected(false);
       setAskForUsername(false);
 
+      const liveMedia = localMediaStateRef.current || {};
+      const liveAudio = desiredAudioRef.current;
+      const liveVideo = desiredVideoRef.current;
+
       socketRef.current.emit('join-call', meetingCode);
 
       socketRef.current.emit('user-info-register', {
-        username: username || user?.name || "Guest",
-        preferredLanguage: lobbyLanguage || preferredLanguage || "en",
+        username: liveMedia.username || username || user?.name || "Guest",
+        preferredLanguage: lobbyLanguageRef.current || preferredLanguage || "en",
         room: meetingCode,
-        audioEnabled: audio,
-        videoEnabled: video
+        audioEnabled: liveAudio,
+        videoEnabled: liveVideo
       });
 
       socketRef.current.emit('media-state-changed', {
         socketId: socketIdRef.current,
-        audioEnabled: audio,
-        videoEnabled: video,
+        audioEnabled: liveAudio,
+        videoEnabled: liveVideo,
         room: meetingCode
       });
     });
 
     socketRef.current.on('join-request-rejected', () => {
+      clearMeetingSession(meetingCode);
       setIsWaitingForHostApproval(false);
       setIsJoinRejected(true);
       addToast('The meeting host declined your request to join', 'error');
@@ -1742,6 +1995,7 @@ const Meeting = () => {
     });
 
     socketRef.current.on('meeting-ended', (data) => {
+      clearMeetingSession(meetingCode);
       addToast(data.message || "The host has ended this meeting.", "warning");
       setIsMeetingEnded(true);
       cleanUpMediaAndConnections();
@@ -1890,6 +2144,7 @@ const Meeting = () => {
     });
 
     socketRef.current.on('remove-participant-request', () => {
+      clearMeetingSession(meetingCode);
       addToast('You have been removed from the meeting by the host', 'error');
       cleanUpMediaAndConnections();
       setTimeout(() => {
@@ -1968,19 +2223,42 @@ const Meeting = () => {
     socketRef.current.on('user-joined', (id, clients) => {
       addToast('A participant joined the meeting', 'success');
 
+      // Prune any stale peer connections or video tiles not present in authoritative server clients list
+      const activeClientSet = new Set(clients || []);
+      Object.keys(connectionsRef.current).forEach((existingId) => {
+        if (!activeClientSet.has(existingId)) {
+          try {
+            connectionsRef.current[existingId].ontrack = null;
+            connectionsRef.current[existingId].onicecandidate = null;
+            connectionsRef.current[existingId].onaddstream = null;
+            connectionsRef.current[existingId].close();
+          } catch (e) {}
+          delete connectionsRef.current[existingId];
+          if (remoteVideoRefs.current) {
+            delete remoteVideoRefs.current[existingId];
+          }
+        }
+      });
+      setVideos((prev) => {
+        const filtered = prev.filter((v) => activeClientSet.has(v.socketId));
+        videoRef.current = filtered;
+        return filtered;
+      });
+
       // Re-broadcast register & current media state to sync with new participant
+      const liveMedia = localMediaStateRef.current || {};
       socketRef.current.emit('user-info-register', {
-        username: username || user?.name || "Guest",
-        preferredLanguage: lobbyLanguage || preferredLanguage || "en",
+        username: liveMedia.username || username || user?.name || "Guest",
+        preferredLanguage: lobbyLanguageRef.current || preferredLanguage || "en",
         room: meetingCode,
-        audioEnabled: audio,
-        videoEnabled: video
+        audioEnabled: desiredAudioRef.current,
+        videoEnabled: desiredVideoRef.current
       });
 
       socketRef.current.emit('media-state-changed', {
         socketId: socketIdRef.current,
-        audioEnabled: audio,
-        videoEnabled: video,
+        audioEnabled: desiredAudioRef.current,
+        videoEnabled: desiredVideoRef.current,
         room: meetingCode
       });
 
@@ -2040,6 +2318,7 @@ const Meeting = () => {
       oscillator.start();
       const track = dst.stream.getAudioTracks()[0];
       if (track) {
+        track._isDummy = true;
         track.enabled = false;
         setTimeout(() => {
           try { ctx.close(); } catch (e) {}
@@ -2060,6 +2339,7 @@ const Meeting = () => {
       const stream = canvas.captureStream ? canvas.captureStream(10) : null;
       if (stream && stream.getVideoTracks()[0]) {
         const track = stream.getVideoTracks()[0];
+        track._isDummy = true;
         track.enabled = false;
         return track;
       }
@@ -2071,42 +2351,58 @@ const Meeting = () => {
 
   const handleVideo = async () => {
     const newVideoState = !video;
-    setVideo(newVideoState);
-    if (window.localStream) {
-      const videoTrack = window.localStream.getVideoTracks()[0];
-      if (videoTrack) {
-        videoTrack.enabled = newVideoState;
-      } else if (newVideoState && navigator.mediaDevices?.getUserMedia) {
-        try {
-          const fresh = await navigator.mediaDevices.getUserMedia({
-            video: selectedVideo ? { deviceId: { exact: selectedVideo } } : true
-          });
-          const newTrack = fresh.getVideoTracks()[0];
-          if (newTrack) {
-            window.localStream.addTrack(newTrack);
-            for (let id in connectionsRef.current) {
-              const pc = connectionsRef.current[id];
-              if (pc && pc.signalingState !== 'closed') {
-                const senders = pc.getSenders ? pc.getSenders() : [];
-                const vSender = senders.find(s => s.track && s.track.kind === 'video');
-                if (vSender) {
-                  await vSender.replaceTrack(newTrack);
-                } else {
-                  pc.addTrack(newTrack, window.localStream);
-                }
+    const stream = localStreamRef.current || window.localStream;
+    const videoTrack = stream?.getVideoTracks()[0];
+
+    if (newVideoState && (!videoTrack || videoTrack._isDummy)) {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        addToast('Camera is unavailable in this browser context.', 'error');
+        return;
+      }
+      try {
+        const fresh = await navigator.mediaDevices.getUserMedia({
+          video: selectedVideoRef.current ? { deviceId: { ideal: selectedVideoRef.current } } : true
+        });
+        const newTrack = fresh.getVideoTracks()[0];
+        if (newTrack && stream) {
+          if (videoTrack) {
+            stream.removeTrack(videoTrack);
+            try { videoTrack.stop(); } catch (e) {}
+          }
+          stream.addTrack(newTrack);
+          newTrack.enabled = true;
+          videoAvailableRef.current = true;
+          setVideoAvailable(true);
+          for (let id in connectionsRef.current) {
+            const pc = connectionsRef.current[id];
+            if (pc && pc.signalingState !== 'closed') {
+              const senders = pc.getSenders ? pc.getSenders() : [];
+              const vSender = senders.find(s => s.track && s.track.kind === 'video');
+              if (vSender) {
+                await vSender.replaceTrack(newTrack);
+              } else {
+                pc.addTrack(newTrack, stream);
               }
             }
           }
-        } catch (e) {
-          handleMediaError(e, 'camera');
         }
+      } catch (e) {
+        handleMediaError(e, 'camera');
+        desiredVideoRef.current = false;
+        setVideo(false);
+        return;
       }
+    } else if (videoTrack) {
+      videoTrack.enabled = newVideoState;
     }
+
+    desiredVideoRef.current = newVideoState;
+    setVideo(newVideoState);
     if (socketRef.current) {
       socketRef.current.emit("media-state-changed", {
         socketId: socketIdRef.current,
         videoEnabled: newVideoState,
-        audioEnabled: audio,
+        audioEnabled: desiredAudioRef.current,
         room: meetingCode
       });
     }
@@ -2114,37 +2410,54 @@ const Meeting = () => {
 
   const handleAudio = async () => {
     const newAudioState = !audio;
-    setAudio(newAudioState);
-    if (window.localStream) {
-      const audioTrack = window.localStream.getAudioTracks()[0];
-      if (audioTrack) {
-        audioTrack.enabled = newAudioState;
-      } else if (newAudioState && navigator.mediaDevices?.getUserMedia) {
-        try {
-          const fresh = await navigator.mediaDevices.getUserMedia({
-            audio: selectedAudio ? { deviceId: { exact: selectedAudio } } : true
-          });
-          const newTrack = fresh.getAudioTracks()[0];
-          if (newTrack) {
-            window.localStream.addTrack(newTrack);
-            for (let id in connectionsRef.current) {
-              const pc = connectionsRef.current[id];
-              if (pc && pc.signalingState !== 'closed') {
-                const senders = pc.getSenders ? pc.getSenders() : [];
-                const aSender = senders.find(s => s.track && s.track.kind === 'audio');
-                if (aSender) {
-                  await aSender.replaceTrack(newTrack);
-                } else {
-                  pc.addTrack(newTrack, window.localStream);
-                }
+    const stream = localStreamRef.current || window.localStream;
+    const audioTrack = stream?.getAudioTracks()[0];
+
+    if (newAudioState && (!audioTrack || audioTrack._isDummy)) {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        addToast('Microphone is unavailable in this browser context.', 'error');
+        return;
+      }
+      try {
+        const fresh = await navigator.mediaDevices.getUserMedia({
+          audio: selectedAudioRef.current ? { deviceId: { ideal: selectedAudioRef.current } } : true
+        });
+        const newTrack = fresh.getAudioTracks()[0];
+        if (newTrack && stream) {
+          if (audioTrack) {
+            stream.removeTrack(audioTrack);
+            try { audioTrack.stop(); } catch (e) {}
+          }
+          stream.addTrack(newTrack);
+          newTrack.enabled = true;
+          audioAvailableRef.current = true;
+          setAudioAvailable(true);
+          try { setupVoiceDetector(stream); } catch (err) {}
+          for (let id in connectionsRef.current) {
+            const pc = connectionsRef.current[id];
+            if (pc && pc.signalingState !== 'closed') {
+              const senders = pc.getSenders ? pc.getSenders() : [];
+              const aSender = senders.find(s => s.track && s.track.kind === 'audio');
+              if (aSender) {
+                await aSender.replaceTrack(newTrack);
+              } else {
+                pc.addTrack(newTrack, stream);
               }
             }
           }
-        } catch (e) {
-          handleMediaError(e, 'microphone');
         }
+      } catch (e) {
+        handleMediaError(e, 'microphone');
+        desiredAudioRef.current = false;
+        setAudio(false);
+        return;
       }
+    } else if (audioTrack) {
+      audioTrack.enabled = newAudioState;
     }
+
+    desiredAudioRef.current = newAudioState;
+    setAudio(newAudioState);
     if (!newAudioState) {
       setActiveSpeaker((curr) => curr === socketIdRef.current ? null : curr);
       if (socketRef.current) {
@@ -2154,7 +2467,7 @@ const Meeting = () => {
     if (socketRef.current) {
       socketRef.current.emit("media-state-changed", {
         socketId: socketIdRef.current,
-        videoEnabled: video,
+        videoEnabled: desiredVideoRef.current,
         audioEnabled: newAudioState,
         room: meetingCode
       });
@@ -2263,13 +2576,19 @@ const Meeting = () => {
       deviceChangeHandlerRef.current = null;
     }
 
-    // Stop active recording if in progress
+    // Stop active recording if in progress; let recorder.onstop handle final save/download & cleanup
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      recordingDurationSnapshotRef.current = recordingStartTimeRef.current
+        ? Math.max(recordingTimeRef.current, Math.round((Date.now() - recordingStartTimeRef.current) / 1000))
+        : recordingTimeRef.current;
       try {
         mediaRecorderRef.current.stop();
-      } catch (e) {}
+      } catch (e) {
+        stopRecordingCleanup();
+      }
+    } else {
+      stopRecordingCleanup();
     }
-    stopRecordingCleanup();
 
     const stopTrackSafely = (track) => {
       if (!track) return;
@@ -2386,18 +2705,22 @@ const Meeting = () => {
       audioContextRef.current = null;
     }
 
-    // 9. Reset state variables
-    setVideo(false);
-    setAudio(false);
-    setScreen(false);
-    setVideos([]);
-    setParticipants([]);
-    setJoinRequests([]);
-    setIsWaitingForHostApproval(false);
-    setIsJoinRejected(false);
+    // 9. Reset state variables only on intentional exit (not page refresh/unload)
+    if (!isUnloadingRef.current) {
+      setVideo(false);
+      setAudio(false);
+      setScreen(false);
+      setVideos([]);
+      setParticipants([]);
+      setJoinRequests([]);
+      setIsWaitingForHostApproval(false);
+      setIsJoinRejected(false);
+      setConnectionStatus('idle');
+    }
   };
 
   const handleEndCall = () => {
+    clearMeetingSession(meetingCode);
     cleanUpMediaAndConnections();
     addToast('Meeting ended', 'info');
     navigate('/home');
@@ -2421,6 +2744,15 @@ const Meeting = () => {
       addToast('Please enter a username to join', 'error');
       return;
     }
+    saveMeetingSession(meetingCode, {
+      joined: true,
+      username: username.trim(),
+      preferredLanguage: lobbyLanguage || preferredLanguage || 'en',
+      audio: desiredAudioRef.current,
+      video: desiredVideoRef.current,
+      selectedVideo: selectedVideoRef.current,
+      selectedAudio: selectedAudioRef.current
+    });
     setAskForUsername(false);
     getMedia();
   };
@@ -3365,7 +3697,12 @@ const Meeting = () => {
                     <button
                       type="button"
                       onClick={() => {
+                        if (!videoAvailableRef.current) {
+                          addToast('Camera is unavailable or permission was denied.', 'warning');
+                          return;
+                        }
                         const next = !video;
+                        desiredVideoRef.current = next;
                         setVideo(next);
                         const stream = localStreamRef.current || window.localStream;
                         if (stream) stream.getVideoTracks().forEach((t) => { t.enabled = next; });
@@ -3388,7 +3725,12 @@ const Meeting = () => {
                     <button
                       type="button"
                       onClick={() => {
+                        if (!audioAvailableRef.current) {
+                          addToast('Microphone is unavailable or permission was denied.', 'warning');
+                          return;
+                        }
                         const next = !audio;
+                        desiredAudioRef.current = next;
                         setAudio(next);
                         const stream = localStreamRef.current || window.localStream;
                         if (stream) stream.getAudioTracks().forEach((t) => { t.enabled = next; });
@@ -3601,6 +3943,36 @@ const Meeting = () => {
               </div>
             </div>
           </div>
+
+          {/* Reconnecting Indicator Banner */}
+          {(connectionStatus === 'reconnecting' || connectionStatus === 'disconnected') && (
+            <div
+              role="status"
+              style={{
+                background: connectionStatus === 'disconnected'
+                  ? 'linear-gradient(90deg, #DC2626, #B91C1C)'
+                  : 'linear-gradient(90deg, #D97706, #F59E0B)',
+                color: '#FFFFFF',
+                padding: '8px 16px',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: '10px',
+                fontWeight: 600,
+                fontSize: '0.84rem',
+                zIndex: 45,
+                width: '100%',
+                boxSizing: 'border-box',
+                textAlign: 'center'
+              }}
+            >
+              <span>
+                {connectionStatus === 'disconnected'
+                  ? 'Disconnected from meeting server. Refresh the page to rejoin.'
+                  : 'Connection interrupted. Reconnecting to meeting and restoring media...'}
+              </span>
+            </div>
+          )}
 
           {/* Autoplay blocked banner */}
           {isAudioAutoplayBlocked && (
@@ -4149,27 +4521,57 @@ const Meeting = () => {
                   borderBottom: '1px solid #1F2937',
                   background: '#090D1A',
                   display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
+                  flexDirection: 'column',
                   gap: '10px'
                 }}>
-                  <span style={{ fontSize: '0.75rem', color: '#9CA3AF', display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 700 }}>
-                    <Globe size={14} color="var(--primary)" /> Preferred Language
-                  </span>
-                  <LanguageSelector
-                    value={lobbyLanguage}
-                    onChange={(lang) => {
-                      setLobbyLanguage(lang);
-                      localStorage.setItem('preferredLanguage', lang);
-                      if (socketRef.current) {
-                        socketRef.current.emit('user-info-update-language', lang);
-                      }
-                      addToast(`Preferred language set to ${lang.toUpperCase()}`, 'success');
-                    }}
-                    style={{ width: 'auto' }}
-                    selectStyle={{ padding: '6px 12px', fontSize: '0.75rem', borderRadius: '6px', background: '#111827', border: '1px solid #374151', color: '#F9FAFB' }}
-                    label={null}
-                  />
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
+                    <span style={{ fontSize: '0.75rem', color: '#9CA3AF', display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 700 }}>
+                      <Globe size={14} color="var(--primary)" /> Preferred Language
+                    </span>
+                    <LanguageSelector
+                      value={lobbyLanguage}
+                      onChange={(lang) => {
+                        setLobbyLanguage(lang);
+                        lobbyLanguageRef.current = lang;
+                        localStorage.setItem('preferredLanguage', lang);
+                        if (socketRef.current) {
+                          socketRef.current.emit('user-info-update-language', lang);
+                        }
+                        addToast(`Preferred language set to ${lang.toUpperCase()}`, 'success');
+                      }}
+                      style={{ width: 'auto' }}
+                      selectStyle={{ padding: '6px 12px', fontSize: '0.75rem', borderRadius: '6px', background: '#111827', border: '1px solid #374151', color: '#F9FAFB' }}
+                      label={null}
+                    />
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                    <span style={{ fontSize: '0.72rem', color: '#9CA3AF', fontWeight: 600 }}>Message View</span>
+                    <div style={{ display: 'flex', gap: '4px', background: '#111827', padding: '3px', borderRadius: '8px', border: '1px solid #1F2937' }}>
+                      {[
+                        { id: 'both', label: 'Both' },
+                        { id: 'translated', label: 'Translated' },
+                        { id: 'original', label: 'Original' }
+                      ].map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => updateDisplayMode(opt.id)}
+                          style={{
+                            border: 'none',
+                            borderRadius: '6px',
+                            padding: '4px 8px',
+                            fontSize: '0.7rem',
+                            fontWeight: 700,
+                            cursor: 'pointer',
+                            background: translationDisplayMode === opt.id ? 'var(--primary)' : 'transparent',
+                            color: translationDisplayMode === opt.id ? '#FFFFFF' : '#9CA3AF'
+                          }}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                 </div>
 
                 {/* Message flow Tab */}
@@ -4203,7 +4605,13 @@ const Meeting = () => {
                                 boxShadow: 'var(--shadow)',
                                 display: 'flex'
                               }}>
-                                <TranslatedMessage text={item.data} translation={item.translation} isMe={isMe} />
+                                <TranslatedMessage
+                                  text={item.data}
+                                  translation={item.translation}
+                                  isMe={isMe}
+                                  displayMode={translationDisplayMode}
+                                  autoTranslate={autoTranslate}
+                                />
                               </div>
                             </div>
                           );

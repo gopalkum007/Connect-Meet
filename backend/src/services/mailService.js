@@ -1,5 +1,4 @@
 import nodemailer from "nodemailer";
-
 /**
  * Send password reset email to the user.
  * Falls back to console logging if SMTP credentials are not configured.
@@ -7,7 +6,13 @@ import nodemailer from "nodemailer";
 export const sendResetPasswordEmail = async ({ to, username, resetUrl }) => {
   const { SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, EMAIL_FROM } = process.env;
 
-  const hasSmtpConfig = SMTP_HOST && SMTP_USER && SMTP_PASS;
+  const hasSmtpConfig = Boolean(SMTP_HOST && SMTP_USER && SMTP_PASS);
+
+  if (!to || typeof to !== "string" || !to.trim()) {
+    console.warn("[EMAIL] Password reset requested for account with no recipient email address.");
+    logResetToConsole(to, username, resetUrl);
+    return { success: false, reason: "no_recipient_email" };
+  }
 
   if (hasSmtpConfig) {
     try {
@@ -48,7 +53,7 @@ export const sendResetPasswordEmail = async ({ to, username, resetUrl }) => {
                 Or copy and paste this link into your browser:<br />
                 <a href="${resetUrl}" style="color: #3B82F6; word-break: break-all;">${resetUrl}</a>
               </p>
-              <p style="color: #64748B; font-size: 12px; margin-top: 24px; border-top: 1px solid #1E293B; paddingTop: 16px;">
+              <p style="color: #64748B; font-size: 12px; margin-top: 24px; border-top: 1px solid #1E293B; padding-top: 16px;">
                 This reset link will expire in 15 minutes. If you did not initiate this request, you can safely ignore this email.
               </p>
             </div>
@@ -61,14 +66,13 @@ export const sendResetPasswordEmail = async ({ to, username, resetUrl }) => {
       return { success: true, messageId: info.messageId };
     } catch (err) {
       console.error("[EMAIL ERROR] Failed to send email via SMTP:", err.message);
-      // Fallback log to console so testing is never blocked
       logResetToConsole(to, username, resetUrl);
-      return { success: true, fallback: true };
+      return { success: false, error: err.message, reason: "smtp_error" };
     }
   } else {
-    // Development / production without SMTP credentials: Log cleanly to server console
+    // SMTP credentials not configured
     logResetToConsole(to, username, resetUrl);
-    return { success: true, simulated: true };
+    return { success: false, simulated: true, reason: "smtp_not_configured" };
   }
 };
 
